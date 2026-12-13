@@ -1,0 +1,23 @@
+{
+  "skills": [
+    "vision-check",
+    "revit-site-from-maps",
+    "revit-structure-builder",
+    "revit-architecture-builder",
+    "revit-materials-render",
+    "revit-bim-objects",
+    "revit-d5-render",
+    "pyrevit-button-builder"
+  ],
+  "shared": {
+    "citykit": {
+      "into": "scripts/citykit",
+      "skills": [
+        "revit-site-from-maps",
+        "revit-structure-builder",
+        "revit-architecture-builder",
+        "revit-materials-render"
+      ]
+    }
+  }
+}
