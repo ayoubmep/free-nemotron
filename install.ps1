@@ -177,25 +177,59 @@ if ($script:Uv -and -not $DryRun) {
     $binDir = (& $script:Uv tool dir --bin 2>$null | Out-String).Trim()
     if ($binDir) { $Omni = Join-Path $binDir "omnibridge.exe" }
 }
+$toolEnv = Join-Path $env:APPDATA "uv\tools\omnibridge-mcp"
+if ($script:Uv -and -not $DryRun) {
+    $toolDir = (& $script:Uv tool dir 2>$null | Out-String).Trim()
+    if ($toolDir) { $toolEnv = Join-Path $toolDir "omnibridge-mcp" }
+}
+
+function Test-Omni {
+    # Installed AND able to run (a half-removed install still has omnibridge.exe).
+    if (-not (Test-Path $Omni)) { return $false }
+    $ErrorActionPreference = "Continue"
+    & $Omni --version *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Get-OmniProcesses {
+    Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and ($_.Path -eq $Omni -or $_.Path -like "$toolEnv\*")
+    }
+}
+
 $haveOmni = Test-Path $Omni
+$omniOk = Test-Omni   # only runs 'omnibridge --version', safe in a dry run too
 if ($SkipOmniBridge) { Say "skipped (-SkipOmniBridge)" }
 elseif ($DryRun) {
-    if ($haveOmni -and -not $UpdateOmniBridge) { Say "${Tag}OmniBridge already installed at $Omni, would keep it" }
-    else { Say "${Tag}would run: uv tool install --force $OmniBridgeSource" }
+    if ($omniOk -and -not $UpdateOmniBridge) { Say "${Tag}OmniBridge installed and working at $Omni, would keep it" }
+    else {
+        if ($haveOmni -and -not $omniOk) { Say "${Tag}OmniBridge is installed but broken (it does not start)" }
+        $busy = @(Get-OmniProcesses)
+        if ($busy.Count -gt 0) { Say ("${Tag}would stop: OmniBridge is in use by {0} process(es); you would be asked to close the apps that use it" -f $busy.Count) }
+        else { Say "${Tag}would run: uv tool install --force $OmniBridgeSource" }
+    }
     Say "${Tag}would run: omnibridge install $OmniBridgeApps"
 } else {
-    if ($haveOmni -and -not $UpdateOmniBridge) {
-        Say "OmniBridge already installed: $Omni (kept; add -UpdateOmniBridge to update it)"
+    if ($omniOk -and -not $UpdateOmniBridge) {
+        Say "OmniBridge already installed and working: $Omni (kept; add -UpdateOmniBridge to update it)"
     } else {
-        & $script:Uv tool install --force $OmniBridgeSource
-        if ($LASTEXITCODE -ne 0) {
-            if ($haveOmni) {
-                Write-Host "OmniBridge could not be updated: it is running in another app (Claude, Cherry Studio, LM Studio...). Keeping the installed version. Close those apps and run again with -UpdateOmniBridge to update." -ForegroundColor DarkYellow
-            } else { Fail "OmniBridge did not install." }
+        if ($haveOmni -and -not $omniOk) { Write-Host "OmniBridge is installed but broken (it does not start). Repairing it." -ForegroundColor DarkYellow }
+        # Never reinstall while it runs: uv would delete half of it and then stop on the locked files.
+        $busy = @(Get-OmniProcesses)
+        if ($busy.Count -gt 0) {
+            Write-Host ""
+            Write-Host ("OmniBridge is in use by {0} running process(es), so it cannot be replaced now." -f $busy.Count) -ForegroundColor Red
+            Write-Host "Close the apps that use it (Claude, Cherry Studio, LM Studio, Cursor...), or stop the OmniBridge servers with:"
+            Write-Host "  Get-Process | Where-Object { `$_.Path -eq '$Omni' -or `$_.Path -like '$toolEnv\*' } | Stop-Process"
+            Fail "Then run this installer again."
         }
+        & $script:Uv tool install --force $OmniBridgeSource
+        if ($LASTEXITCODE -ne 0) { Fail "OmniBridge did not install." }
         & $script:Uv tool update-shell | Out-Null
         $binDir = (& $script:Uv tool dir --bin | Out-String).Trim()
         if ($binDir) { $Omni = Join-Path $binDir "omnibridge.exe" }
+        if (-not (Test-Omni)) { Fail "OmniBridge installed but does not start. Run '$Omni --version' to see why." }
+        Say "OmniBridge installed and working."
     }
     if (-not (Test-Path $Omni)) { Fail "omnibridge.exe not found at $Omni." }
     Say "Installing the OmniBridge add-ins into your CAD apps ($OmniBridgeApps)..."
