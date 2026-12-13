@@ -108,6 +108,27 @@ class Links(unittest.TestCase):
             self.assertNotIn(payload[i:i + 8], text)
 
 
+class CheckKey(unittest.TestCase):
+    def test_error_shows_reason_without_key(self):
+        import urllib.error
+        body = io.BytesIO(('{"detail": "bad header Bearer %s"}' % FAKE_KEY).encode())
+        err = urllib.error.HTTPError(cs.NVIDIA_BASE_URL, 400, "Bad Request", {}, body)
+        old = cs.urllib.request.urlopen
+
+        def boom(*a, **k):
+            raise err
+        cs.urllib.request.urlopen = boom
+        try:
+            with self.assertRaises(SystemExit) as e:
+                run(["check-key"])
+        finally:
+            cs.urllib.request.urlopen = old
+        msg = str(e.exception)
+        self.assertIn("HTTP 400", msg)
+        self.assertIn("NVIDIA said", msg)
+        self.assertNotIn(FAKE_KEY, msg)
+
+
 class Skills(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

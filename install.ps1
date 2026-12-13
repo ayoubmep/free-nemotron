@@ -23,6 +23,9 @@
   database looks different. Without -Direct the installer uses Cherry's own import links, and you
   click OK twice in Cherry.
 
+.PARAMETER UpdateOmniBridge
+  Reinstall OmniBridge even if it is already installed (close apps that use it first).
+
 .PARAMETER Python
   Use this Python (3.9+) for the helper scripts instead of uv's Python.
 
@@ -36,6 +39,7 @@ param(
     [switch]$DryRun,
     [switch]$Direct,
     [switch]$SkipOmniBridge,
+    [switch]$UpdateOmniBridge,
     [switch]$SkipSkills,
     [switch]$SkipKeyCheck,
     [string]$OmniBridgeSource = "https://github.com/ayoubmep/omnibridge-mcp/archive/refs/heads/main.zip",
@@ -112,6 +116,11 @@ if (-not (Test-Path $CherryData)) {
     else { Fail "Cherry Studio has not been opened yet. Open it once, close it, then run this again." }
 }
 
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($IsAdmin) {
+    Write-Host "Note: this window runs as Administrator. That is not needed. Cherry Studio will not be started from here, so it does not run as Administrator. If Cherry's import windows do not appear, run this again from a normal PowerShell window." -ForegroundColor DarkYellow
+}
+
 # ------------------------------------------------------------- 1. the key
 Step 1 "NVIDIA API key"
 $saved = [Environment]::GetEnvironmentVariable("NVIDIA_API_KEY", "User")
@@ -164,16 +173,30 @@ if (-not $SkipKeyCheck) {
 }
 
 $Omni = Join-Path $env:USERPROFILE ".local\bin\omnibridge.exe"
+if ($script:Uv -and -not $DryRun) {
+    $binDir = (& $script:Uv tool dir --bin 2>$null | Out-String).Trim()
+    if ($binDir) { $Omni = Join-Path $binDir "omnibridge.exe" }
+}
+$haveOmni = Test-Path $Omni
 if ($SkipOmniBridge) { Say "skipped (-SkipOmniBridge)" }
 elseif ($DryRun) {
-    Say "${Tag}would run: uv tool install --force $OmniBridgeSource"
+    if ($haveOmni -and -not $UpdateOmniBridge) { Say "${Tag}OmniBridge already installed at $Omni, would keep it" }
+    else { Say "${Tag}would run: uv tool install --force $OmniBridgeSource" }
     Say "${Tag}would run: omnibridge install $OmniBridgeApps"
 } else {
-    & $script:Uv tool install --force $OmniBridgeSource
-    if ($LASTEXITCODE -ne 0) { Fail "OmniBridge did not install." }
-    & $script:Uv tool update-shell | Out-Null
-    $binDir = (& $script:Uv tool dir --bin).Trim()
-    if ($binDir) { $Omni = Join-Path $binDir "omnibridge.exe" }
+    if ($haveOmni -and -not $UpdateOmniBridge) {
+        Say "OmniBridge already installed: $Omni (kept; add -UpdateOmniBridge to update it)"
+    } else {
+        & $script:Uv tool install --force $OmniBridgeSource
+        if ($LASTEXITCODE -ne 0) {
+            if ($haveOmni) {
+                Write-Host "OmniBridge could not be updated: it is running in another app (Claude, Cherry Studio, LM Studio...). Keeping the installed version. Close those apps and run again with -UpdateOmniBridge to update." -ForegroundColor DarkYellow
+            } else { Fail "OmniBridge did not install." }
+        }
+        & $script:Uv tool update-shell | Out-Null
+        $binDir = (& $script:Uv tool dir --bin | Out-String).Trim()
+        if ($binDir) { $Omni = Join-Path $binDir "omnibridge.exe" }
+    }
     if (-not (Test-Path $Omni)) { Fail "omnibridge.exe not found at $Omni." }
     Say "Installing the OmniBridge add-ins into your CAD apps ($OmniBridgeApps)..."
     & $Omni install $OmniBridgeApps
@@ -206,6 +229,10 @@ if ($Direct) {
     Step 4 "Cherry Studio settings (Cherry's own import links)"
     if (-not (Get-Process -Name "Cherry Studio" -ErrorAction SilentlyContinue)) {
         if ($DryRun) { Say "${Tag}would start Cherry Studio" }
+        elseif ($IsAdmin) {
+            Say "Open Cherry Studio from the Start menu (normally, not as Administrator)."
+            Pause-Enter "Press Enter when Cherry Studio is open"
+        }
         else { Start-Process -FilePath $CherryExe; Say "Starting Cherry Studio..."; Start-Sleep -Seconds 10 }
     }
     $a = @("links", "--which", "provider", "--omnibridge", $Omni)

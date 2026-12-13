@@ -571,7 +571,13 @@ def cmd_check_key(a):
                 403: "the key has no access to this model",
                 404: "the model id was not found at NVIDIA",
                 429: "rate limited - the key works, try again in a minute"}.get(e.code, "")
-        sys.exit("key check failed: HTTP %s %s" % (e.code, hint))
+        try:  # NVIDIA's own reason, without the key
+            detail = redact(e.read().decode("utf-8", "replace"), key).strip().replace("\n", " ")[:300]
+        except Exception:
+            detail = ""
+        if e.code == 400 and not hint:
+            hint = "- NVIDIA refused the request. A saved key with a typo or a missing character often gives this: run again and type N to paste the key fresh."
+        sys.exit("key check failed: HTTP %s %s%s" % (e.code, hint, ("\n  NVIDIA said: " + detail) if detail else ""))
     except Exception as e:
         sys.exit("key check failed: %s" % redact(str(e), key))
 
