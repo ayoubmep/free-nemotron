@@ -1,10 +1,14 @@
 # free-nemotron
 
-A free AI architect assistant on your PC (installer name: cherry-architect): **Cherry Studio** + **NVIDIA Nemotron 3 Ultra** + **OmniBridge**.
+A free AI architect assistant on your PC: **Cherry Studio** + **NVIDIA Nemotron 3 Ultra** + **OmniBridge**.
 It builds in Revit and Blender, uses ready-made CAD skills, and checks its own work with a vision model
 before it tells you it is done.
 
-You give it one thing: your NVIDIA API key. The installer does the rest.
+One command, one key, then you chat:
+
+1. Run the command below.
+2. Paste your NVIDIA key.
+3. Chat.
 
 Windows 10/11. macOS later.
 
@@ -20,32 +24,38 @@ Windows 10/11. macOS later.
 
 ## Install
 
-1. Install [Cherry Studio](https://cherry-ai.com) (2.2 or newer). Open it once, then close it.
-2. Get a free NVIDIA key: go to [build.nvidia.com](https://build.nvidia.com), sign in, open any model,
-   click **Get API Key**. It starts with `nvapi-`. The free tier is rate-limited and meant for trying things out.
-3. Download this repository (green **Code** button > **Download ZIP**) and unzip it.
-4. In the unzipped folder, right-click empty space > **Open in Terminal**, and run:
+1. Open **PowerShell** (Start menu > type `PowerShell` > Enter; a normal window, not "as Administrator")
+   and run this command:
+
+```powershell
+irm https://raw.githubusercontent.com/ayoubmep/free-nemotron/v0.2.0/get.ps1 | iex
+```
+
+2. **Paste your key** when it asks (it stays hidden). No key yet? Go to
+   [build.nvidia.com](https://build.nvidia.com), sign in, open any model, click **Get API Key**. It starts
+   with `nvapi-`. The free tier is rate-limited and meant for trying things out.
+3. **Chat.** Cherry Studio opens on the **Architect** chat. Type what you want to build.
+
+That's it. The installer installs Cherry Studio if you don't have it (from winget, or from Cherry's
+official GitHub release with its checksum checked), plus uv, OmniBridge and the skills, and sets Cherry up:
+your key, Nemotron 3 Ultra as the default model, OmniBridge switched on, the Architect assistant and its
+first chat. The first time, Cherry shows its privacy notice: read it and accept it, the chat is behind it.
+
+The command downloads the tagged release `v0.2.0` (not the changing main branch) to
+`%LOCALAPPDATA%\free-nemotron\v0.2.0` and runs its `install.ps1`. Read
+[get.ps1](get.ps1) and [install.ps1](install.ps1) first if you like.
+
+**Already have Cherry Studio?** Same command. Close Cherry when the installer asks. It backs up Cherry's
+database first and only adds things: your chats, assistants and other keys stay. Made for Cherry Studio
+2.2.x; if your Cherry stores its settings differently, the installer changes nothing in the database and
+uses Cherry's own import windows instead (you click OK twice and import the assistant yourself).
+
+**From a download instead of the one-liner:** green **Code** button > **Download ZIP**, unzip, right-click
+the folder > **Open in Terminal**, and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
-
-5. Paste your key when it asks (it stays hidden). In Cherry Studio, click **OK** on the NVIDIA window,
-   then **Install** on the OmniBridge window and switch OmniBridge on.
-6. Import the assistant: Cherry Studio > Library > Assistants > **Import Assistant** >
-   `presets\architect-assistant.json`. Pick **Nemotron 3 Ultra 550B A55B** and attach **omnibridge**.
-7. Restart Cherry Studio.
-
-**Fully automatic option.** Close Cherry Studio and run:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Direct
-```
-
-This writes the settings straight into Cherry's database: key, models, default model, OmniBridge switched
-on, and the Architect assistant with OmniBridge attached, so steps 5 and 6 are not needed. It backs the
-database up first and stops without changing anything if your Cherry version stores settings differently.
-Made for Cherry Studio 2.2.x.
 
 **See first, change nothing:**
 
@@ -96,15 +106,18 @@ In Cherry Studio, open **Architect** and ask:
   (`%APPDATA%\CherryStudio\Data\cherrystudio.sqlite`). This is how Cherry works.
 - Nowhere else. The installer never prints it, never writes it to a file, and never sends it anywhere but
   NVIDIA (one tiny test request) and Cherry.
-- With the default (non-`-Direct`) install, the key goes to Cherry inside a `cherrystudio://` link, so it is
-  briefly on the command line of the Cherry process that receives the link.
+- Only when the installer falls back to Cherry's import windows (`-UseLinks`, or a Cherry version it does
+  not know), the key goes to Cherry inside a `cherrystudio://` link, so it is briefly on the command line of
+  the Cherry process that receives the link.
 
 ## Install options
 
 | Option | What it does |
 |---|---|
-| `-DryRun` | Shows every step, changes nothing. With `-Direct`, it tries the settings on a temporary copy of Cherry's database, checks the copy, then deletes it. |
-| `-Direct` | Writes Cherry's settings directly (Cherry must be closed, backup first). |
+| `-DryRun` | Shows every step, installs and changes nothing. It tries the Cherry settings on a temporary copy of Cherry's database, checks the copy, then deletes it. |
+| `-UseLinks` | Does not write Cherry's database; uses Cherry's own import windows (you click OK, import the assistant yourself). |
+| `-Direct` | Writes Cherry's database and stops if that is not possible (no fall-back to the import windows). |
+| `-NoOpen` | Does not open Cherry Studio at the end. |
 | `-SkipOmniBridge` | Does not install OmniBridge. |
 | `-SkipSkills` | Does not copy the skills. |
 | `-SkipKeyCheck` | Does not send the test request to NVIDIA. |
@@ -118,11 +131,16 @@ In Cherry Studio, open **Architect** and ask:
   Cherry > Settings > Providers > NVIDIA.
 - OmniBridge: `omnibridge uninstall all`, then `uv tool uninstall omnibridge-mcp`.
 - Old skill folders replaced by the installer are in `%LOCALAPPDATA%\cherry-architect\backups`.
+- Cherry Studio itself: Windows Settings > Apps > Cherry Studio > Uninstall. The downloaded installer
+  files are in `%LOCALAPPDATA%\free-nemotron`.
 
 ## Troubleshooting
 
-- **"Cherry Studio has not been opened yet"**: open Cherry once, close it, run again.
-- **Key check fails with 401**: copy the key again from build.nvidia.com.
+- **Cherry did not finish its first start**: open Cherry once yourself, close it (tray icon > Quit), run
+  the command again.
+- **Key check fails**: the installer asks for the key again (3 tries). Copy it fresh from build.nvidia.com.
+- **Undo Cherry's settings**: close Cherry, copy the backup from `%LOCALAPPDATA%\cherry-architect\backups\<date>\cherrystudio.sqlite`
+  over `%APPDATA%\CherryStudio\Data\cherrystudio.sqlite` (delete the `-wal` and `-shm` files next to it first).
 - **OmniBridge does not show tools**: Cherry > Settings > MCP > switch omnibridge on. Run `omnibridge apps`
   to see which CAD apps are reachable; the CAD app must be open.
 - **vision-check says the key is missing**: restart Cherry Studio after installing.
@@ -135,7 +153,8 @@ python -m unittest discover -s tests -v
 ```
 
 The tests run offline. They check the deep links against Cherry's own parsing rules, the skill copy,
-and the `-Direct` database changes on a database built from Cherry 2.2.8's schema.
+and the database changes (provider, models, OmniBridge, Architect assistant and chat, setup wizard) on a
+database built from Cherry 2.2.8's schema.
 How Cherry stores its settings, and why the installer does what it does:
 [docs/HOW-CHERRY-STORES-CONFIG.md](docs/HOW-CHERRY-STORES-CONFIG.md).
 

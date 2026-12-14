@@ -46,6 +46,10 @@ def make_db(path, with_nvidia=True):
                     "order_key, created_at, updated_at) VALUES ('nvidia','nvidia','nvidia','[]',0,'al',1,1)")
     con.execute("INSERT INTO assistant (id, name, prompt, emoji, settings, order_key, created_at, updated_at) "
                 "VALUES ('a-old','Default','','x','{}','a0',1,1)")
+    con.execute("INSERT INTO preference (scope, key, value, created_at, updated_at) "
+                "VALUES ('default','app.onboarding.provider_setup.status','\"pending\"',1,1)")
+    con.execute("INSERT INTO app_state (key, value, created_at, updated_at) "
+                "VALUES ('seedRunner:bootstrapCompleted','true',1,1)")
     con.commit()
     con.close()
 
@@ -118,12 +122,16 @@ class CheckKey(unittest.TestCase):
         def boom(*a, **k):
             raise err
         cs.urllib.request.urlopen = boom
+        buf = io.StringIO()
+        os.environ["NVIDIA_API_KEY"] = FAKE_KEY
         try:
-            with self.assertRaises(SystemExit) as e:
-                run(["check-key"])
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(buf):
+                cs.main(["check-key"])
         finally:
             cs.urllib.request.urlopen = old
-        msg = str(e.exception)
+            os.environ.pop("NVIDIA_API_KEY", None)
+        self.assertEqual(e.exception.code, cs.EXIT_BAD_KEY)  # install.ps1 asks for the key again
+        msg = buf.getvalue()
         self.assertIn("HTTP 400", msg)
         self.assertIn("NVIDIA said", msg)
         self.assertNotIn(FAKE_KEY, msg)
@@ -236,7 +244,21 @@ class Direct(unittest.TestCase):
         self.assertEqual(con.execute("SELECT count(*) FROM assistant_mcp_server WHERE assistant_id=?", (aid,)).fetchone()[0], 1)
         self.assertEqual(con.execute("SELECT is_active, args FROM mcp_server WHERE name='omnibridge'").fetchone(),
                          (1, '["serve"]'))
+        topic_id, t_assistant = con.execute("SELECT id, assistant_id FROM topic").fetchone()
+        self.assertEqual(t_assistant, aid)
+        self.assertEqual(topic_id[14], "7")  # UUIDv7 like Cherry's own ids
+        root = con.execute("SELECT role, parent_id, data, status, fts_rowid FROM message WHERE topic_id=?",
+                           (topic_id,)).fetchall()
+        self.assertEqual(len(root), 1)
+        self.assertEqual(root[0][:4], ("root", None, '{"parts": []}', "success"))
+        self.assertIsNotNone(root[0][4], "Cherry's search trigger ran")
+        self.assertEqual(con.execute("SELECT value FROM preference WHERE key='app.onboarding.provider_setup.status'")
+                         .fetchone()[0], '"completed"')
+        self.assertIsNone(con.execute("SELECT 1 FROM preference WHERE key='app.privacy.data_collection.enabled'")
+                          .fetchone(), "existing install: the user's privacy choice is not touched")
         con.close()
+        out = run(["open-chat", "--data", self.data, "--dry-run"])
+        self.assertIn("cherrystudio://navigate/app/chat?topicId=" + topic_id, out)
         # Second run changes nothing it should not: no duplicate key, assistant or server.
         self.direct()
         con = sqlite3.connect(self.db)
@@ -244,13 +266,29 @@ class Direct(unittest.TestCase):
         self.assertEqual(con.execute("SELECT count(*) FROM assistant WHERE name='Architect'").fetchone()[0], 1)
         self.assertEqual(con.execute("SELECT count(*) FROM mcp_server").fetchone()[0], 1)
         self.assertEqual(con.execute("SELECT count(*) FROM user_model").fetchone()[0], 2)
+        self.assertEqual(con.execute("SELECT count(*) FROM topic").fetchone()[0], 1)
+        self.assertEqual(con.execute("SELECT count(*) FROM message").fetchone()[0], 1)
         con.close()
+
+    def test_fresh_install_turns_data_collection_off(self):
+        make_db(self.db)
+        self.direct("--fresh")
+        con = sqlite3.connect(self.db)
+        self.assertEqual(con.execute("SELECT value FROM preference WHERE key='app.privacy.data_collection.enabled'")
+                         .fetchone()[0], "false")
+        con.close()
+
+    def test_wait_ready(self):
+        with self.assertRaises(SystemExit):  # no database yet
+            run(["wait-ready", "--data", self.data, "--timeout", "1"])
+        make_db(self.db)
+        self.assertIn("created its settings", run(["wait-ready", "--data", self.data, "--timeout", "5"]))
 
     def test_stops_without_nvidia_row(self):
         make_db(self.db, with_nvidia=False)
         with self.assertRaises(SystemExit) as e:
             self.direct()
-        self.assertIn("nothing was changed", str(e.exception))
+        self.assertEqual(e.exception.code, cs.EXIT_NOT_COMPATIBLE)
         con = sqlite3.connect(self.db)
         self.assertEqual(con.execute("SELECT count(*) FROM mcp_server").fetchone()[0], 0)
         con.close()
@@ -261,7 +299,12 @@ class Direct(unittest.TestCase):
         con.close()
         with self.assertRaises(SystemExit) as e:
             self.direct()
-        self.assertIn("Nothing was changed", str(e.exception))
+        self.assertEqual(e.exception.code, cs.EXIT_NOT_COMPATIBLE)
+
+    def test_no_database_means_fallback(self):
+        with self.assertRaises(SystemExit) as e:
+            self.direct()
+        self.assertEqual(e.exception.code, cs.EXIT_NOT_COMPATIBLE)
 
 
 class Preset(unittest.TestCase):
@@ -280,6 +323,17 @@ class Preset(unittest.TestCase):
 
 
 class NoSecretsInRepo(unittest.TestCase):
+    def test_one_liner_is_pinned_to_a_tag(self):
+        import re
+        get = open(os.path.join(HERE, "..", "get.ps1"), encoding="ascii").read()
+        version = re.search(r'\$FnVersion = "(v\d+\.\d+\.\d+)"', get).group(1)
+        self.assertNotIn("heads/main", get)
+        self.assertNotIn("/main/", get)
+        self.assertIn("archive/refs/tags/$FnVersion.zip", get)
+        readme = open(os.path.join(HERE, "..", "README.md"), encoding="utf-8").read()
+        for text in (get, readme):  # the command people copy names the same tag
+            self.assertIn("raw.githubusercontent.com/ayoubmep/free-nemotron/%s/get.ps1" % version, text)
+
     def test_no_key_like_strings(self):
         import re
         pat = re.compile(r"nvapi-[A-Za-z0-9_-]{20,}")

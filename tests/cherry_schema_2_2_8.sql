@@ -136,3 +136,95 @@ CREATE TABLE `agent_global_skill` (
 	`created_at` integer NOT NULL,
 	`updated_at` integer NOT NULL
 , `mirror_enabled` integer DEFAULT true NOT NULL);
+CREATE TABLE "topic" (
+	`id` text PRIMARY KEY NOT NULL,
+	`name` text DEFAULT '' NOT NULL,
+	`is_name_manually_edited` integer DEFAULT false NOT NULL,
+	`assistant_id` text,
+	`active_node_id` text,
+	`trace_id` text,
+	`order_key` text NOT NULL,
+	`last_activity_at` integer NOT NULL,
+	`created_at` integer NOT NULL,
+	`updated_at` integer NOT NULL,
+	`deleted_at` integer,
+	FOREIGN KEY (`assistant_id`) REFERENCES `assistant`(`id`) ON UPDATE no action ON DELETE set null
+);
+CREATE TABLE `message` (
+	`id` text PRIMARY KEY NOT NULL,
+	`parent_id` text,
+	`topic_id` text NOT NULL,
+	`role` text NOT NULL,
+	`data` text NOT NULL,
+	`searchable_text` text DEFAULT '' NOT NULL,
+	`status` text NOT NULL,
+	`siblings_group_id` integer DEFAULT 0 NOT NULL,
+	`model_id` text,
+	`message_snapshot` text,
+	`stats` text,
+	`fts_rowid` integer,
+	`created_at` integer NOT NULL,
+	`updated_at` integer NOT NULL,
+	`deleted_at` integer, `compaction_summary` text,
+	FOREIGN KEY (`topic_id`) REFERENCES `topic`(`id`) ON UPDATE no action ON DELETE cascade,
+	FOREIGN KEY (`model_id`) REFERENCES `user_model`(`id`) ON UPDATE no action ON DELETE set null,
+	FOREIGN KEY (`parent_id`) REFERENCES `message`(`id`) ON UPDATE no action ON DELETE cascade,
+	CONSTRAINT "message_role_check" CHECK("message"."role" IN ('user', 'assistant', 'system', 'root')),
+	CONSTRAINT "message_status_check" CHECK("message"."status" IN ('pending', 'success', 'error', 'paused')),
+	CONSTRAINT "message_root_parent_check" CHECK(("message"."role" = 'root') = ("message"."parent_id" is null))
+);
+CREATE VIRTUAL TABLE message_fts USING fts5(
+    searchable_text,
+    content='message',
+    content_rowid='fts_rowid',
+    tokenize='trigram'
+  );
+CREATE TABLE `app_state` (
+	`key` text PRIMARY KEY NOT NULL,
+	`value` text NOT NULL,
+	`description` text,
+	`created_at` integer NOT NULL,
+	`updated_at` integer NOT NULL
+);
+CREATE TRIGGER message_ai AFTER INSERT ON message BEGIN
+    UPDATE message SET
+      fts_rowid = (SELECT COALESCE(MAX(fts_rowid), 0) + 1 FROM message),
+      searchable_text = COALESCE((
+  SELECT group_concat(text, ' ')
+  FROM (
+    SELECT json_extract(value, '$.text') AS text
+    FROM json_each(json_extract(NEW.data, '$.parts'))
+    WHERE json_extract(value, '$.type') = 'text'
+      AND json_extract(value, '$.text') IS NOT NULL
+      AND trim(json_extract(value, '$.text')) != ''
+
+    UNION ALL
+
+    SELECT json_extract(value, '$.data.content') AS text
+    FROM json_each(json_extract(NEW.data, '$.parts'))
+    WHERE json_extract(value, '$.type') IN ('data-code', 'data-translation', 'data-compact')
+      AND json_extract(value, '$.data.content') IS NOT NULL
+      AND trim(json_extract(value, '$.data.content')) != ''
+
+    UNION ALL
+
+    SELECT json_extract(value, '$.data.compactedContent') AS text
+    FROM json_each(json_extract(NEW.data, '$.parts'))
+    WHERE json_extract(value, '$.type') = 'data-compact'
+      AND json_extract(value, '$.data.compactedContent') IS NOT NULL
+      AND trim(json_extract(value, '$.data.compactedContent')) != ''
+
+    UNION ALL
+
+    SELECT json_extract(value, '$.data.message') AS text
+    FROM json_each(json_extract(NEW.data, '$.parts'))
+    WHERE json_extract(value, '$.type') = 'data-error'
+      AND json_extract(value, '$.data.message') IS NOT NULL
+      AND trim(json_extract(value, '$.data.message')) != ''
+
+  )
+), '')
+    WHERE id = NEW.id;
+    INSERT INTO message_fts(rowid, searchable_text)
+    SELECT fts_rowid, searchable_text FROM message WHERE id = NEW.id;
+  END;

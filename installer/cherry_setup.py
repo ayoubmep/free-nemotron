@@ -4,7 +4,9 @@ Called by install.ps1. Every command can be run on its own:
 
     python cherry_setup.py skills      [--data DIR] [--home DIR] [--dry-run]
     python cherry_setup.py links       [--omnibridge EXE] [--dry-run]      (key from NVIDIA_API_KEY)
-    python cherry_setup.py direct      [--data DIR] [--omnibridge EXE] [--dry-run]
+    python cherry_setup.py direct      [--data DIR] [--omnibridge EXE] [--fresh] [--dry-run]
+    python cherry_setup.py wait-ready  [--data DIR] [--timeout S]     (after Cherry's first start)
+    python cherry_setup.py open-chat   [--data DIR] [--dry-run]       (opens the Architect chat)
     python cherry_setup.py verify      [--data DIR]
     python cherry_setup.py check-key                                       (key from NVIDIA_API_KEY)
     python cherry_setup.py export-preset [--out FILE]
@@ -71,7 +73,17 @@ REQUIRED_COLUMNS = {
     "assistant": {"id", "name", "prompt", "emoji", "description", "model_id", "settings",
                   "order_key", "created_at", "updated_at", "deleted_at"},
     "assistant_mcp_server": {"assistant_id", "mcp_server_id", "created_at", "updated_at"},
+    "topic": {"id", "name", "assistant_id", "active_node_id", "order_key", "last_activity_at", "created_at",
+              "updated_at", "deleted_at"},
+    "message": {"id", "parent_id", "topic_id", "role", "data", "status", "siblings_group_id", "created_at",
+                "updated_at", "deleted_at"},
 }
+EXIT_BAD_KEY = 2         # install.ps1 asks for the key again on this code
+EXIT_NOT_COMPATIBLE = 3  # install.ps1 falls back to Cherry's own import links on this code
+
+
+class NotCompatible(Exception):
+    """This Cherry Studio cannot be set up directly (other schema, not initialised)."""
 
 
 # ----------------------------------------------------------------- helpers
@@ -82,6 +94,14 @@ def out(msg=""):
 
 def now_ms():
     return int(time.time() * 1000)
+
+
+def uuid7():
+    """Time-ordered UUID (version 7), the id format Cherry Studio uses for topics and messages."""
+    b = bytearray(now_ms().to_bytes(6, "big") + os.urandom(10))
+    b[6] = (b[6] & 0x0F) | 0x70
+    b[8] = (b[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(b)))
 
 
 def default_data_dir():
@@ -334,15 +354,15 @@ def registry_preset_ids(install_dir):
     return {m.get("id") for m in models if isinstance(m, dict)}
 
 
-def apply_direct(con, key, omnibridge_exe, prompt, preset_ids, log):
-    """All changes in one transaction. Returns nothing; raises on any problem."""
+def apply_direct(con, key, omnibridge_exe, prompt, preset_ids, log, fresh=False):
+    """All changes in one transaction. Returns the Architect chat's topic id; raises on any problem."""
     t = now_ms()
     # 1. NVIDIA provider: add the key, enable it, set the base URL.
     row = con.execute("SELECT api_keys, endpoint_configs FROM user_provider WHERE provider_id=?",
                       (PROVIDER_ID,)).fetchone()
     if not row:
-        raise RuntimeError("Cherry Studio has no 'nvidia' provider row yet. Open Cherry Studio once, close it, "
-                           "and run again.")
+        raise NotCompatible("Cherry Studio has no 'nvidia' provider yet (it was never started, or this version "
+                            "names it differently)")
     keys = json.loads(row[0] or "[]")
     if any(isinstance(k, dict) and k.get("key") == key for k in keys):
         for k in keys:
@@ -424,11 +444,48 @@ def apply_direct(con, key, omnibridge_exe, prompt, preset_ids, log):
                 "VALUES (?,?,?,?)", (aid, mcp_id, t, t))
     log("assistant Architect: OmniBridge attached")
 
+    # 6. Skip Cherry's provider-setup wizard: the provider is set up. Cherry still shows its privacy
+    #    policy window, which the user accepts themselves.
+    def set_pref(k, value):
+        con.execute("INSERT INTO preference (scope, key, value, created_at, updated_at) VALUES ('default', ?, ?, ?, ?) "
+                    "ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (k, json.dumps(value), t, t))
+    r = con.execute("SELECT value FROM preference WHERE key='app.onboarding.provider_setup.status'").fetchone()
+    if not r or r[0] == json.dumps("pending"):
+        set_pref("app.onboarding.provider_setup.status", "completed")
+        log("Cherry's provider setup wizard: marked done")
+    if fresh:
+        # The wizard is where Cherry asks about anonymous data collection. Fresh installs only: the
+        # private choice. Existing installs keep what their user chose.
+        set_pref("app.privacy.data_collection.enabled", False)
+        log("Cherry's anonymous data collection: off (fresh install; Settings > Privacy to change)")
+
+    # 7. A chat with the Architect, newest of all, so Cherry opens on it.
+    r = con.execute("SELECT id FROM topic WHERE assistant_id=? AND deleted_at IS NULL "
+                    "ORDER BY last_activity_at DESC LIMIT 1", (aid,)).fetchone()
+    if r:
+        topic_id = r[0]
+        con.execute("UPDATE topic SET last_activity_at=?, updated_at=? WHERE id=?", (t, t, topic_id))
+        log("Architect chat: already there, moved to the top")
+    else:
+        topic_id = uuid7()
+        first = con.execute("SELECT MIN(order_key) FROM topic WHERE deleted_at IS NULL").fetchone()[0]
+        con.execute("INSERT INTO topic (id, name, assistant_id, active_node_id, order_key, last_activity_at, "
+                    "created_at, updated_at) VALUES (?, '', ?, NULL, ?, ?, ?, ?)",
+                    (topic_id, aid, key_before(first), t, t, t))
+        # Every Cherry topic has exactly one virtual root message (MessageService.createRootMessageTx).
+        con.execute("INSERT INTO message (id, parent_id, topic_id, role, data, status, siblings_group_id, "
+                    "created_at, updated_at) VALUES (?, NULL, ?, 'root', ?, 'success', 0, ?, ?)",
+                    (uuid7(), topic_id, json.dumps({"parts": []}), t, t))
+        log("Architect chat: created")
+    return topic_id
+
 
 def cmd_direct(a):
     db = os.path.join(a.data, "cherrystudio.sqlite")
     if not os.path.isfile(db):
-        sys.exit("No Cherry Studio database at %s. Open Cherry Studio once, close it, run again." % db)
+        out("No Cherry Studio database at %s (Cherry was never started)." % db)
+        sys.exit(EXIT_NOT_COMPATIBLE)
     if not a.dry_run and cherry_running():
         sys.exit("Cherry Studio is running. Close it (tray icon > Quit), then run again.")
     key = get_key(required=not a.dry_run) or "nvapi-DRYRUN-PLACEHOLDER"
@@ -465,12 +522,13 @@ def cmd_direct(a):
         con.close()
         if a.dry_run:
             shutil.rmtree(os.path.dirname(work), ignore_errors=True)
-        sys.exit("This Cherry Studio version stores settings differently (missing: %s). Nothing was changed. "
-                 "Run install.ps1 without -Direct to use Cherry's own import links." % ", ".join(missing))
+        out("This Cherry Studio version stores settings differently (missing: %s). Nothing was changed."
+            % ", ".join(missing))
+        sys.exit(EXIT_NOT_COMPATIBLE)
     tag = "[dry-run] " if a.dry_run else ""
     try:
         con.execute("BEGIN IMMEDIATE")
-        apply_direct(con, key, exe, read_prompt(), preset_ids, lambda m: out(tag + m))
+        apply_direct(con, key, exe, read_prompt(), preset_ids, lambda m: out(tag + m), fresh=a.fresh)
         bad = con.execute("PRAGMA foreign_key_check").fetchall()
         if bad:
             raise RuntimeError("foreign key check failed: %r" % bad[:3])
@@ -480,6 +538,9 @@ def cmd_direct(a):
         con.close()
         if a.dry_run:
             shutil.rmtree(os.path.dirname(work), ignore_errors=True)
+        if isinstance(e, NotCompatible):
+            out("Stopped, nothing was changed: %s" % e)
+            sys.exit(EXIT_NOT_COMPATIBLE)
         sys.exit("Stopped, nothing was changed: %s" % redact(str(e), key))
     con.close()
     out("%sCherry Studio settings written%s" % (tag, " (to the copy only)" if a.dry_run else ""))
@@ -527,6 +588,11 @@ def verify_db(db, key=None):
         bound = con.execute("SELECT 1 FROM assistant_mcp_server WHERE assistant_id=? AND mcp_server_id=?",
                             (asst[0], m[0])).fetchone()
         line(bool(bound), "assistant Architect has OmniBridge attached")
+    if asst:
+        tp = architect_topic(con)
+        line(bool(tp), "Architect chat ready")
+    o = con.execute("SELECT value FROM preference WHERE key='app.onboarding.provider_setup.status'").fetchone()
+    line(not o or o[0] != json.dumps("pending"), "Cherry's setup wizard done")
     try:
         cat = {n for (n,) in con.execute("SELECT folder_name FROM agent_global_skill")}
         need = load_manifest()["skills"]
@@ -537,6 +603,55 @@ def verify_db(db, key=None):
         pass
     con.close()
     return ok
+
+
+def architect_topic(con):
+    r = con.execute("SELECT t.id FROM topic t JOIN assistant a ON a.id = t.assistant_id WHERE a.name=? AND "
+                    "a.deleted_at IS NULL AND t.deleted_at IS NULL ORDER BY t.last_activity_at DESC LIMIT 1",
+                    (ASSISTANT_NAME,)).fetchone()
+    return r[0] if r else None
+
+
+def ro_connect(db):
+    return sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True, timeout=5)
+
+
+def cmd_wait_ready(a):
+    """After Cherry's very first start: wait until it has created its database and seeded it."""
+    db = os.path.join(a.data, "cherrystudio.sqlite")
+    end = time.time() + a.timeout
+    while time.time() < end:
+        if os.path.isfile(db):
+            try:
+                con = ro_connect(db)
+                done = con.execute("SELECT 1 FROM app_state WHERE key='seedRunner:bootstrapCompleted'").fetchone()
+                nv = con.execute("SELECT 1 FROM user_provider WHERE provider_id=?", (PROVIDER_ID,)).fetchone()
+                con.close()
+                if done and nv:
+                    out("Cherry Studio has created its settings.")
+                    return
+            except sqlite3.Error:
+                pass  # tables not there yet
+        time.sleep(2)
+    sys.exit("Cherry Studio did not finish its first start within %d s." % a.timeout)
+
+
+def cmd_open_chat(a):
+    db = os.path.join(a.data, "cherrystudio.sqlite")
+    topic = None
+    if os.path.isfile(db):
+        con = ro_connect(db)
+        try:
+            topic = architect_topic(con)
+        except sqlite3.Error:
+            topic = None
+        con.close()
+    url = "cherrystudio://navigate/app/chat" + ("?topicId=" + topic if topic else "")
+    if a.url_only:  # install.ps1 starts Cherry with this link as its argument
+        out(url)
+        return
+    out(("[dry-run] would open " if a.dry_run else "opening ") + url)
+    open_url(url, a.dry_run)
 
 
 def cmd_verify(a):
@@ -576,8 +691,12 @@ def cmd_check_key(a):
         except Exception:
             detail = ""
         if e.code == 400 and not hint:
-            hint = "- NVIDIA refused the request. A saved key with a typo or a missing character often gives this: run again and type N to paste the key fresh."
-        sys.exit("key check failed: HTTP %s %s%s" % (e.code, hint, ("\n  NVIDIA said: " + detail) if detail else ""))
+            hint = "- NVIDIA refused the request. A key with a typo or a missing character often gives this: paste it fresh."
+        if e.code == 429:
+            out("key OK (NVIDIA says: rate limited for a minute)")
+            return
+        out("key check failed: HTTP %s %s%s" % (e.code, hint, ("\n  NVIDIA said: " + detail) if detail else ""))
+        sys.exit(EXIT_BAD_KEY if e.code in (400, 401, 403) else 1)
     except Exception as e:
         sys.exit("key check failed: %s" % redact(str(e), key))
 
@@ -619,6 +738,12 @@ def main(argv=None):
     s = common(sub.add_parser("direct"))
     s.add_argument("--omnibridge")
     s.add_argument("--install-dir", default=default_install_dir())
+    s.add_argument("--fresh", action="store_true", help="Cherry was just installed: no user choices to keep")
+    s = sub.add_parser("wait-ready")
+    s.add_argument("--data", default=default_data_dir())
+    s.add_argument("--timeout", type=int, default=180)
+    s = common(sub.add_parser("open-chat"))
+    s.add_argument("--url-only", action="store_true", help="print the link instead of opening it")
     s = sub.add_parser("verify")
     s.add_argument("--data", default=default_data_dir())
     sub.add_parser("check-key")
@@ -626,7 +751,8 @@ def main(argv=None):
     s.add_argument("--out")
     a = p.parse_args(argv)
     {"skills": cmd_skills, "remove-skills": cmd_remove_skills, "links": cmd_links, "direct": cmd_direct,
-     "verify": cmd_verify, "check-key": cmd_check_key, "export-preset": cmd_export_preset}[a.cmd](a)
+     "verify": cmd_verify, "check-key": cmd_check_key, "export-preset": cmd_export_preset,
+     "wait-ready": cmd_wait_ready, "open-chat": cmd_open_chat}[a.cmd](a)
 
 
 if __name__ == "__main__":
